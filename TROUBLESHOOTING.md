@@ -25,6 +25,7 @@ have already fixed your issue.
   - [The launcher finds more than one Live installation](#the-launcher-finds-more-than-one-live-installation)
   - [Live 11: Max for Live fails after the first launch](#live-11-max-for-live-fails-after-the-first-launch)
   - [Live 11: media files can crash Live](#live-11-media-files-can-crash-live)
+  - [Browser activation times out](#browser-activation-times-out)
 - [Sound and PipeASIO](#sound-and-pipeasio)
   - [Live has no sound](#live-has-no-sound)
   - [I can't change any audio settings in Live](#i-cant-change-any-audio-settings-in-live)
@@ -257,6 +258,31 @@ Live 11 will start again. A fix for this is coming soon.
 If you import WMA or video files in Live 11, the codecs used by Live 11 will
 cause Live under Linux to crash. This is a known issue, but we do not intend to
 fix it at this time.
+
+### Browser activation times out
+
+If the browser reaches Ableton's activation page but stays on
+“Communicating with Live” or eventually reports a timeout, first complete the
+activation while Live remains open. Some Firefox-based browsers have been
+associated with this handoff failing.
+
+With Live still running, retry the captured `ableton://authorize?...` callback
+through the launcher from a terminal:
+
+```bash
+ableton-live 'ableton://authorize?...'
+```
+
+Use the complete callback URL emitted by the browser or protocol handler. The
+URL contains an authorization token: do not post it in an issue, paste it into
+shared logs, or commit it to a repository. If the shell command succeeds, Live
+should report that it is unlocked; restart Live only after checking the
+authorization status.
+
+If browser handoff still fails, use Ableton's offline `.auz` authorization
+flow where available instead of repeating the callback. When reporting the
+problem, include your browser, Live version, launcher output, and the relevant
+`Log.txt` lines with the `ableton://` query values and licence keys redacted.
 
 ## Sound and PipeASIO
 
