@@ -1082,9 +1082,26 @@ appear. If they do not, open a
 your network type, whether a VPN or firewall is active, and the output of
 `sh ~/Downloads/install-ableton-latest.run link status`.
 
+## Plugin window contents render too small (fractional scaling)
+
+On displays using fractional scaling (e.g. 150%), a plugin window may open at
+the correct size while its contents are drawn at a fraction of the window —
+typically ~2/3 scale — with the remainder of the window left empty.
+
+This affects plugins whose Windows UI uses Direct2D/DirectComposition (notably
+JUCE 8 based plugins) under a compositor that reports a fractional scale
+factor to Wine. The plugin's content renders at the integer part of the scale
+while its top-level window is sized for the fractional scale.
+
+Workaround: pin Wine's display scaling to 100% for the prefix by adding a
+`dpi=100` line to `~/.config/ableton-wine/preferences`, then restart Live.
+Alternatively set the environment variable `ABLETON_DPI_MODE=100` when
+launching. The UI will render at 96 dpi (smaller, but correctly proportioned).
+
 ## Report a problem
 
 Use the [GitHub issue form](https://github.com/shibco/ableton-linux/issues/new/choose).
 Include the Live edition, this project's release number, Linux distribution,
 desktop environment, and the exact action that failed. Do not attach Ableton
 installers, authorization files, licence keys, projects, or plugin credentials.
+

@@ -11,7 +11,7 @@ point-version gap with upstream's actively-maintained branch and with ENCORE
 The rebase involved five merge conflicts and uncovered three additional build
 breaks, plus a `build.sh`/`pipefail` tooling issue.
 
-The Wine series contains 95 patch files and ends at 0107. The absent numbers
+The Wine series contains 97 patch files and ends at 0109. The absent numbers
 are 0027, 0044, 0072, 0074, 0090 through 0095, 0097, and 0098; their reasons
 are declared in `SERIES_GAPS` in `scripts/build-audit.sh`. Patch 0073 keeps
 the wheel coordinate fix separate. Patch 0100 combines 10 pointer patches.
@@ -432,4 +432,16 @@ Apply them in sequence with the rest of the series.
   expose, so a Direct3D frame copied before the window manager mapped the
   window comes back without a new present from Live (issue 263). It uses a
   window-owner-thread callback, revalidates geometry and ignores partial
-  exposes. See `notes/ABLETON-WINE-OFFSCREEN-EXPOSE.md`.
+  exposes. See `notes/ABLETON-WINE-OFFSCREEN-EXPOSE.md`.- `0108` retries a hinted `FT_Load_Glyph` with `FT_LOAD_NO_HINTING` when the
+  TrueType interpreter fails, at dwrite's outline, bounding-box, bitmap, and
+  advance call sites. Fonts with VTT bytecode that overflows FreeType's
+  interpreter (error 130) render unhinted instead of returning empty glyphs,
+  which left interface text invisible. Loads already running unhinted or
+  unscaled are unchanged.
+- `0109` implements the WinRT `IDeviceInformationStatics` audio paths.
+  `FindAllAsyncDeviceClass` and `GetAqsFilterFromDeviceClass` return real
+  render and capture endpoints from `IMMDeviceEnumerator` instead of
+  `E_NOTIMPL`; audio endpoints are not SWD device interfaces, so the
+  DevGetObjects path cannot see them. Applications that enumerate audio
+  devices through `Windows.Devices.Enumeration` now see their device list.
+
