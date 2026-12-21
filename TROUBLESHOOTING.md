@@ -1085,8 +1085,8 @@ your network type, whether a VPN or firewall is active, and the output of
 ## Plugin window contents render too small (fractional scaling)
 
 On displays using fractional scaling (e.g. 150%), a plugin window may open at
-the correct size while its contents are drawn at a fraction of the window —
-typically ~2/3 scale — with the remainder of the window left empty.
+the correct size while its contents are drawn at a fraction of the window
+(typically ~2/3 scale), with the remainder of the window left empty.
 
 This affects plugins whose Windows UI uses Direct2D/DirectComposition (notably
 JUCE 8 based plugins) under a compositor that reports a fractional scale
@@ -1097,6 +1097,22 @@ Workaround: pin Wine's display scaling to 100% for the prefix by adding a
 `dpi=100` line to `~/.config/ableton-wine/preferences`, then restart Live.
 Alternatively set the environment variable `ABLETON_DPI_MODE=100` when
 launching. The UI will render at 96 dpi (smaller, but correctly proportioned).
+
+## Live crashes when opening a plugin's custom editor
+
+Some plugins build their editor on top of an embedded browser (WebView2).
+The WebView2 browser process cannot currently run under Wine, so the
+plugin's view creation returns NULL, and a host that dereferences it
+without checking crashes a moment after the plugin is inserted.
+
+The plugin itself still works; only its custom editor is affected.
+
+Workaround: in Live, open **Preferences → Plug-Ins** and uncheck
+**Auto-Open Plug-In Custom Editors**. The plugin then loads and processes
+audio without requesting its editor view, so inserting it no longer
+crashes Live. Opening the editor manually afterwards may still crash, and
+even if the window opens it will render empty until WebView2 support in
+Wine improves.
 
 ## Report a problem
 
