@@ -1,0 +1,226 @@
+Subject: windows.devices.enumeration: enumerate audio endpoints for
+ FindAllAsyncDeviceClass
+
+FindAllAsyncDeviceClass() and the matching GetAqsFilterFromDeviceClass()
+were stubs, so applications that enumerate audio devices through the
+WinRT API instead of classic MMDeviceAPI got E_NOTIMPL and an empty
+device list. Audio endpoints are not registered as SWD device
+interfaces either, so routing the class through the DevGetObjects path
+would still return nothing.
+
+Query IMMDeviceEnumerator for the requested flow (both flows for
+DeviceClass_All) and wrap each active endpoint in a DeviceInformation
+whose id is the mmdevapi endpoint id, with Enabled, InstanceId and
+FriendlyName properties taken from the endpoint property store. Other
+device classes still produce an empty collection instead of an error,
+matching Windows behaviour for classes without devices. A missing
+MMDeviceEnumerator returns the empty collection rather than failing
+the async operation.
+
+GetAqsFilterFromDeviceClass() returns the System.Devices.
+InterfaceClassGuid AQS filter for the two audio classes using the
+DEVINTERFACE_AUDIO_RENDER and DEVINTERFACE_AUDIO_CAPTURE guids.
+---
+ dlls/windows.devices.enumeration/main.c | 146 +++++++++++++++++++++++-
+ 1 file changed, 142 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/windows.devices.enumeration/main.c b/dlls/windows.devices.enumeration/main.c
+index 081260d..13df968 100644
+--- a/dlls/windows.devices.enumeration/main.c
++++ b/dlls/windows.devices.enumeration/main.c
+@@ -27,6 +27,8 @@
+ #include "devquery.h"
+ #include "aqs.h"
+ #include "devpkey.h"
++#include "mmdeviceapi.h"
++#include "propvarutil.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -39,6 +41,9 @@ struct devquery_params
+     struct aqs_expr *expr;
+     DEVPROPCOMPKEY *prop_keys;
+     ULONG prop_keys_len;
++    /* FindAllAsyncDeviceClass() stores the requested class here; -1 keeps
++       DevGetObjects on the regular interface query path. */
++    LONG device_class;
+     LONG ref;
+ };
+ 
+@@ -108,6 +113,7 @@ static HRESULT devquery_params_create( DEV_OBJECT_TYPE type, struct aqs_expr *ex
+     impl->expr = expr;
+     impl->prop_keys = prop_keys;
+     impl->prop_keys_len = prop_keys_len;
++    impl->device_class = -1;
+     *out = &impl->IUnknown_iface;
+     return S_OK;
+ }
+@@ -725,6 +731,108 @@ static HRESULT WINAPI device_statics_CreateFromIdAsyncAdditionalProperties( IDev
+     return E_NOTIMPL;
+ }
+ 
++static HRESULT enum_audio_endpoints( IMMDeviceEnumerator *devenum, EDataFlow flow, IVector_IInspectable *vector )
++{
++    IMMDeviceCollection *devices;
++    IMMDevice *device;
++    IPropertyStore *store;
++    IDeviceInformation *info;
++    DEVPROP_BOOLEAN enabled = TRUE;
++    PROPVARIANT pv;
++    LPWSTR id = NULL;
++    UINT count, i;
++    HRESULT hr;
++
++    if (FAILED( hr = IMMDeviceEnumerator_EnumAudioEndpoints( devenum, flow, DEVICE_STATE_ACTIVE, &devices ) ))
++        return hr;
++
++    if (FAILED( hr = IMMDeviceCollection_GetCount( devices, &count ) )) goto done;
++
++    for (i = 0; SUCCEEDED( hr ) && i < count; i++)
++    {
++        if (FAILED( hr = IMMDeviceCollection_Item( devices, i, &device ) )) break;
++
++        PropVariantInit( &pv );
++        if (SUCCEEDED( hr = IMMDevice_GetId( device, &id ) ) &&
++            SUCCEEDED( hr = IMMDevice_OpenPropertyStore( device, STGM_READ, &store ) ) &&
++            SUCCEEDED( hr = IPropertyStore_GetValue( store, (PROPERTYKEY *)&DEVPKEY_Device_FriendlyName, &pv ) ))
++        {
++            IPropertyStore_Release( store );
++            if (pv.vt == VT_LPWSTR)
++            {
++                DEVPROPERTY props[] =
++                {
++                    { { DEVPKEY_DeviceInterface_Enabled, DEVPROP_STORE_SYSTEM, NULL }, DEVPROP_TYPE_BOOLEAN, sizeof( enabled ), &enabled },
++                    { { DEVPKEY_Device_InstanceId, DEVPROP_STORE_SYSTEM, NULL }, DEVPROP_TYPE_STRING, (ULONG)((wcslen( id ) + 1) * sizeof( WCHAR )), id },
++                    { { DEVPKEY_DeviceInterface_FriendlyName, DEVPROP_STORE_SYSTEM, NULL }, DEVPROP_TYPE_STRING, (ULONG)((wcslen( pv.pwszVal ) + 1) * sizeof( WCHAR )), pv.pwszVal },
++                };
++                DEV_OBJECT obj = { DevObjectTypeDeviceInterface, id, ARRAY_SIZE( props ), props };
++
++                if (SUCCEEDED( hr = device_information_create( &obj, &info ) ))
++                {
++                    hr = IVector_IInspectable_Append( vector, (IInspectable *)info );
++                    IDeviceInformation_Release( info );
++                }
++            }
++        }
++
++        PropVariantClear( &pv );
++        CoTaskMemFree( id );
++        id = NULL;
++        IMMDevice_Release( device );
++    }
++
++done:
++    IMMDeviceCollection_Release( devices );
++    return hr;
++}
++
++static HRESULT find_all_device_class_async( DeviceClass class, PROPVARIANT *result )
++{
++    static const struct vector_iids iids =
++    {
++        .vector = &IID_IVector_IInspectable,
++        .view = &IID_IVectorView_DeviceInformation,
++        .iterable = &IID_IIterable_DeviceInformation,
++        .iterator = &IID_IIterator_DeviceInformation,
++    };
++    IVectorView_DeviceInformation *view = NULL;
++    IVector_IInspectable *vector;
++    HRESULT hr;
++
++    if (FAILED( hr = vector_create( &iids, (void *)&vector ) )) return hr;
++
++    /* Audio endpoints live under MMDevices\Audio in the registry and are not
++       registered as SWD device interfaces, so a DevGetObjects query can never
++       see them. Enumerate MMDeviceAPI directly for the audio classes. */
++    if (class == DeviceClass_All || class == DeviceClass_AudioRender || class == DeviceClass_AudioCapture)
++    {
++        const EDataFlow first = class == DeviceClass_AudioCapture ? eCapture : eRender;
++        const EDataFlow last = class == DeviceClass_AudioRender ? eRender : eCapture;
++        IMMDeviceEnumerator *devenum;
++        EDataFlow flow;
++
++        hr = CoCreateInstance( &CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER,
++                               &IID_IMMDeviceEnumerator, (void **)&devenum );
++        if (SUCCEEDED( hr ))
++        {
++            for (flow = first; flow <= last && SUCCEEDED( hr ); flow++)
++                hr = enum_audio_endpoints( devenum, flow, vector );
++            IMMDeviceEnumerator_Release( devenum );
++        }
++        else if (hr == REGDB_E_CLASSNOTREG)
++            hr = S_OK; /* no multimedia stack: report an empty collection */
++    }
++
++    if (SUCCEEDED( hr )) hr = IVector_IInspectable_GetView( vector, (void *)&view );
++    IVector_IInspectable_Release( vector );
++    if (FAILED( hr )) return hr;
++
++    result->vt = VT_UNKNOWN;
++    result->punkVal = (IUnknown *)view;
++    return hr;
++}
++
+ static HRESULT find_all_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+ {
+     static const struct vector_iids iids =
+@@ -747,6 +855,8 @@ static HRESULT find_all_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *
+     if (!called_async) return STATUS_PENDING;
+ 
+     params = impl_from_IUnknown( param );
++    if (params->device_class != -1)
++        return find_all_device_class_async( params->device_class, result );
+     if (params->expr)
+     {
+         filters = params->expr->filters;
+@@ -788,8 +898,18 @@ static HRESULT WINAPI device_statics_FindAllAsync( IDeviceInformationStatics *if
+ static HRESULT WINAPI device_statics_FindAllAsyncDeviceClass( IDeviceInformationStatics *iface, DeviceClass class,
+                                                               IAsyncOperation_DeviceInformationCollection **op )
+ {
+-    FIXME( "iface %p, class %d, op %p stub!\n", iface, class, op );
+-    return E_NOTIMPL;
++    IUnknown *params;
++    HRESULT hr;
++
++    TRACE( "iface %p, class %d, op %p\n", iface, class, op );
++
++    if (FAILED( hr = devquery_params_create( DevObjectTypeDeviceInterface, NULL, NULL, 0, &params ) )) return hr;
++    impl_from_IUnknown( params )->device_class = class;
++
++    hr = async_operation_inspectable_create( &IID_IAsyncOperation_DeviceInformationCollection, (IUnknown *)iface, params, find_all_async,
++                                             (IAsyncOperation_IInspectable **)op );
++    IUnknown_Release( params );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI device_statics_FindAllAsyncAqsFilter( IDeviceInformationStatics *iface, HSTRING filter,
+@@ -883,8 +1003,26 @@ DEFINE_IINSPECTABLE( device_statics2, IDeviceInformationStatics2, struct device_
+ static HRESULT WINAPI device_statics2_GetAqsFilterFromDeviceClass( IDeviceInformationStatics2 *iface, DeviceClass device_class,
+                                                                    HSTRING *filter )
+ {
+-    FIXME( "iface %p, device_class %u, filter %p stub!\n", iface, device_class, filter );
+-    return E_NOTIMPL;
++    const GUID *guid;
++    WCHAR buf[96];
++
++    TRACE( "iface %p, device_class %u, filter %p\n", iface, device_class, filter );
++
++    switch (device_class)
++    {
++    case DeviceClass_AudioRender:  guid = &DEVINTERFACE_AUDIO_RENDER;  break;
++    case DeviceClass_AudioCapture: guid = &DEVINTERFACE_AUDIO_CAPTURE; break;
++    case DeviceClass_All:
++        return WindowsCreateString( L"", 0, filter );
++    default:
++        FIXME( "unsupported class %u\n", device_class );
++        return E_NOTIMPL;
++    }
++
++    swprintf( buf, ARRAY_SIZE( buf ), L"System.Devices.InterfaceClassGuid:=\"{%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}\"",
++              guid->Data1, guid->Data2, guid->Data3, guid->Data4[0], guid->Data4[1],
++              guid->Data4[2], guid->Data4[3], guid->Data4[4], guid->Data4[5], guid->Data4[6], guid->Data4[7] );
++    return WindowsCreateString( buf, wcslen( buf ), filter );
+ }
+ 
+ static HRESULT WINAPI device_statics2_CreateFromIdAsync( IDeviceInformationStatics2 *iface, HSTRING device_id,
+
