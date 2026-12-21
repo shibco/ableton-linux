@@ -516,6 +516,51 @@ static void check_source_contracts(const char *pointer, const char *dnd)
     else if (!failures) pass("drag target acceptance and lifetime share one terminal path");
 }
 
+/* Patch 0108: an application warps back to an anchor after each motion event,
+ * and the server truncates positions.  Balanced motion must cancel out. */
+static long long warped_drag(double step, unsigned int pairs, int carry_remainder)
+{
+    double carry = 0.0, server = 0.0;
+    long long total = 0;
+    unsigned int i;
+
+    for (i = 0; i < 2 * pairs; i++)
+    {
+        double position, moved;
+
+        server += i % 2 ? step : -step;
+        position = server + carry;
+        moved = floor(position);
+        if (moved == 0.0) continue;  /* the application sees no motion */
+        total += (long long)moved;
+        if (carry_remainder) carry = position - moved;
+        server = 0.0;                /* the warp drops the sub-pixel part */
+    }
+    return total;
+}
+
+static void check_warp_remainder(void)
+{
+    static const double steps[] = {0.3, 0.9, 1.2, 1.5, 2.7};
+    size_t i;
+
+    for (i = 0; i < sizeof(steps) / sizeof(steps[0]); i++)
+    {
+        if (llabs(warped_drag(steps[i], 1000, 1)) > 3)
+        {
+            fail("sub-pixel warp remainder", "balanced motion moved the control");
+            return;
+        }
+        /* Smaller steps stay inside one pixel when they alternate. */
+        if (steps[i] > 1.0 && warped_drag(steps[i], 1000, 0) > -900)
+        {
+            fail("sub-pixel warp remainder", "the reducer no longer shows the original drift");
+            return;
+        }
+    }
+    pass("balanced drag motion cancels out across warps");
+}
+
 int main(int argc, char **argv)
 {
     const char *pointer_path = "patches/0100-winex11-conserve-pointer-input-and-recover-core-drags.patch";
@@ -545,6 +590,7 @@ int main(int argc, char **argv)
     check_pinch_reducer();
     check_lease_reducer();
     check_inertia_reducer();
+    check_warp_remainder();
     check_source_contracts(pointer, dnd);
 
     free(pointer_text.data);

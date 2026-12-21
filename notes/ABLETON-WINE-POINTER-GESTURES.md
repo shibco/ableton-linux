@@ -137,6 +137,13 @@ Wine uses its standard path when Xorg or XWayland moves the pointer. Wine resets
 correction after button, focus, capture, cursor, device, and thread changes. A
 release uses the same coordinate model as its drag motion.
 
+`WarpEmulation=enabled` starts each drag with correction. Patch 0108 stops it
+once a motion event shows that XWayland applied a warp.
+
+XWayland reports whole pixels, and a warp discards the sub-pixel part. Patch
+0108 carries that remainder to the next warp, so motion that cancels out leaves
+a control where it was.
+
 ## Drag and drop
 
 Patch 0101 uses a separate Windows drag transaction. It releases the target
