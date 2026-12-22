@@ -10,7 +10,7 @@ SERIES="$root/patches/SERIES.sha256"
 say()  { printf '%s\n' "$*"; }
 fail() { printf '!! %s\n' "$*" >&2; exit 1; }
 
-readonly REQUIRED_WINE_TAIL='0107-win32u-restore-offscreen-client-content-on-expose.patch'
+readonly REQUIRED_WINE_TAIL='0108-winex11-keep-sub-pixel-motion-and-detect-applied-warps.patch'
 readonly REQUIRED_PERFORMANCE_TAIL='performance/0001-ntdll-alertable-sleep-fast-path.patch'
 readonly REQUIRED_PIPEASIO_TAIL='pipeasio/0016-classify-pipeasio-forcers-by-bound-node-id.patch'
 
@@ -467,6 +467,7 @@ STAMP_ONLY='
 0052|logic-only (DT_HIDEPREFIX on the menu bar DrawTextW call; no new string literal)
 0053|logic-only (WM_GETMINMAXINFO minimum exported as PMinSize hints; no new string literal)
 0054|logic-only (per-string SystemLink font fallback in draw_menu_item, plus the calc_menu_item_size CJK-measurement fix; no new string literal)
+0108|logic-only (sub-pixel warp remainder and applied-warp detection; no new string literal)
 0067|logic-only (drops the video-memory precondition on the 0061 synthesised description; reuses the 0061 string literal)
 0070|logic-only (break Alt/F10 menu-bar arming when the app consumes the chord key; no new string literal)
 0073|logic-only (both wheel messages preserve screen coordinates and skip non-client filter prediction; adds no string literal)

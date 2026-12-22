@@ -1,0 +1,354 @@
+Subject: winex11: keep sub-pixel motion across warps and detect applied warps
+
+Issue #300: fader, knob and automation drags in Live run away or snap back to
+their previous value. Two separate faults cause this under XWayland.
+
+Live hides the cursor and warps it back to the press position after every
+motion event. The X server reports whole-pixel positions by dropping the
+fraction, and a warp then discards that fraction. Accelerated mouse motion is
+fractional, so a move up or left always counts as at least one pixel, while an
+equal move down or right may count as none. The error always has the same sign
+and grows with the event rate. With a 1000 Hz pointer, 600 one-count events
+that cancel out moved a control by -300 pixels. Keep the fraction that each
+XI_Motion event carries, and add the remainder of the last reported position
+to the positions reported after the next warp.
+
+WarpEmulation=enabled assumes that the server ignores every warp. XWayland
+does apply warps once it has locked the pointer for a client with a hidden
+cursor. Correcting those too subtracts the previous step from every step, so
+the control barely moves and returns exactly to its start value on release.
+Compare the first motion event after each warp with its raw delta, stop the
+correction once a warp was applied, and keep the last verdict when the event
+does not decide. Sub-pixel positions make this work for one-pixel warps.
+
+WarpEmulation=auto keeps its vote rules. Xorg never records a warp here, so
+its positions do not change.
+
+diff --git a/dlls/winex11.drv/mouse.c b/dlls/winex11.drv/mouse.c
+index 7880e555c31351b150caf4c6eef3faf2909e6082..21e382a436e98deafe28f822e4aaf927b04ee43d 100644
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -165,6 +165,16 @@ static struct
+      * Only then may the release be reported there too; a drag whose motion
+      * went out native must end with a native release. */
+     BOOL delivered_this_drag;
++    /* Set once a warp of this drag provably moved the server pointer. */
++    BOOL warp_applied;
++    /* The server truncates pointer positions, and a warp discards their
++     * sub-pixel part.  An application which warps back after every motion would
++     * lose up to one pixel per event, always towards the top left, so carry the
++     * remainder from each warp to the next. */
++    double cooked_x, cooked_y;          /* sub-pixel part of the last server position */
++    double prewarp_x, prewarp_y;        /* the same, when the last warp was requested */
++    double carry_x, carry_y;            /* remainder to add since the last warp */
++    double remainder_x, remainder_y;    /* remainder left by the last reported position */
+ } warp_emulation;
+ static pthread_mutex_t warp_emulation_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static volatile LONG xwayland_server = -1;
+@@ -1014,6 +1024,16 @@ void warp_emulation_cancel(void)
+     pthread_mutex_unlock( &warp_emulation_mutex );
+ }
+ 
++/* Forget the sub-pixel state, warp_emulation_mutex must be held. */
++static void warp_emulation_reset_subpixel(void)
++{
++    warp_emulation.warp_applied = FALSE;
++    warp_emulation.cooked_x = warp_emulation.cooked_y = 0.0;
++    warp_emulation.prewarp_x = warp_emulation.prewarp_y = 0.0;
++    warp_emulation.carry_x = warp_emulation.carry_y = 0.0;
++    warp_emulation.remainder_x = warp_emulation.remainder_y = 0.0;
++}
++
+ static void warp_emulation_disarm(void)
+ {
+     pthread_mutex_lock( &warp_emulation_mutex );
+@@ -1024,6 +1044,7 @@ static void warp_emulation_disarm(void)
+     warp_emulation.synthetic_pending = FALSE;
+     warp_emulation.raw_seen = FALSE;
+     warp_emulation.delivered_this_drag = FALSE;
++    warp_emulation_reset_subpixel();
+     pthread_mutex_unlock( &warp_emulation_mutex );
+ }
+ 
+@@ -1041,6 +1062,7 @@ static void warp_emulation_button_press( unsigned int button )
+     warp_emulation.synthetic_pending = FALSE;
+     warp_emulation.raw_seen = FALSE;
+     warp_emulation.delivered_this_drag = FALSE;
++    warp_emulation_reset_subpixel();
+     /* Wheel requests are X buttons too, but they are transitions rather than
+      * held drag ownership. They cancel a probe without remaining latched. */
+     if (button_up_flags[index])
+@@ -1065,6 +1087,7 @@ static void warp_emulation_button_release( unsigned int button )
+     warp_emulation.synthetic_pending = FALSE;
+     warp_emulation.raw_seen = FALSE;
+     warp_emulation.delivered_this_drag = FALSE;
++    warp_emulation_reset_subpixel();
+     if (button_up_flags[index])
+     {
+         bit = 1u << index;
+@@ -1122,6 +1145,7 @@ static void warp_emulation_record_warp( POINT target, POINT prewarp, unsigned in
+         warp_emulation.synthetic_pending = FALSE;
+         warp_emulation.raw_seen = FALSE;
+         warp_emulation.delivered_this_drag = FALSE;
++        warp_emulation_reset_subpixel();
+         pthread_mutex_unlock( &warp_emulation_mutex );
+         return;
+     }
+@@ -1139,11 +1163,39 @@ static void warp_emulation_record_warp( POINT target, POINT prewarp, unsigned in
+     warp_emulation.raw_time = 0;
+     warp_emulation.raw_dx = warp_emulation.raw_dy = 0.0;
+     warp_emulation.pending = TRUE;
+-    warp_emulation.reporting = pointer_config.warp_emulation == POINTER_WARP_ENABLED ||
+-                               warp_emulation.failed_votes >= WARP_EMULATION_FAILURE_VOTES;
++    if (pointer_config.warp_emulation == POINTER_WARP_ENABLED)
++        warp_emulation.reporting = !warp_emulation.warp_applied;
++    else
++        warp_emulation.reporting = warp_emulation.failed_votes >= WARP_EMULATION_FAILURE_VOTES;
++    warp_emulation.carry_x = warp_emulation.remainder_x;
++    warp_emulation.carry_y = warp_emulation.remainder_y;
++    warp_emulation.prewarp_x = warp_emulation.cooked_x;
++    warp_emulation.prewarp_y = warp_emulation.cooked_y;
++    warp_emulation.cooked_x = warp_emulation.cooked_y = 0.0;
+     pthread_mutex_unlock( &warp_emulation_mutex );
+ }
+ 
++/* Whole pixels to add to the truncated server position, warp_emulation_mutex must be held. */
++static POINT warp_emulation_subpixel_offset(void)
++{
++    double x = warp_emulation.carry_x + warp_emulation.cooked_x;
++    double y = warp_emulation.carry_y + warp_emulation.cooked_y;
++    POINT offset;
++
++    /* Emulated positions are relative to the pre-warp position, native ones
++     * to the whole pixel the pointer was warped to. */
++    if (warp_emulation.reporting)
++    {
++        x -= warp_emulation.prewarp_x;
++        y -= warp_emulation.prewarp_y;
++    }
++    offset.x = floor( x );
++    offset.y = floor( y );
++    warp_emulation.remainder_x = x - offset.x;
++    warp_emulation.remainder_y = y - offset.y;
++    return offset;
++}
++
+ static double warp_point_distance( POINT a, POINT b )
+ {
+     return max( fabs( (double)a.x - b.x ), fabs( (double)a.y - b.y ) );
+@@ -1152,24 +1204,22 @@ static double warp_point_distance( POINT a, POINT b )
+ /* Decide from the first non-synthetic event after a warp.  The accelerated
+  * raw delta lets us distinguish a cooked event based on the server's pre-warp
+  * point from one based on the requested target. */
+-static enum warp_probe_result warp_emulation_probe( Display *display, POINT pos, Time time )
++static enum warp_probe_result warp_emulation_probe( Display *display, POINT pos, Time time, BOOL exact )
+ {
+     double span = warp_point_distance( warp_emulation.target, warp_emulation.prewarp );
+-    POINT failed, applied;
+-    double failed_error, applied_error, tolerance;
++    double failed_error, applied_error, tolerance, x, y;
+ 
+-    if (span < 8.0 || !warp_emulation.raw_seen || warp_emulation.raw_conflict ||
++    if (span < (exact ? 1.0 : 8.0) || !warp_emulation.raw_seen || warp_emulation.raw_conflict ||
+         warp_emulation.raw_generation != warp_emulation.generation ||
+         warp_emulation.raw_display != display || warp_emulation.raw_time != time)
+         return WARP_PROBE_AMBIGUOUS;
+ 
+-    failed.x = warp_emulation.prewarp.x + round( warp_emulation.raw_dx );
+-    failed.y = warp_emulation.prewarp.y + round( warp_emulation.raw_dy );
+-    applied.x = warp_emulation.target.x + round( warp_emulation.raw_dx );
+-    applied.y = warp_emulation.target.y + round( warp_emulation.raw_dy );
+-    failed_error = warp_point_distance( pos, failed );
+-    applied_error = warp_point_distance( pos, applied );
+-    tolerance = min( 8.0, max( 2.0, span / 8.0 ) );
++    x = pos.x + warp_emulation.cooked_x - warp_emulation.raw_dx;
++    y = pos.y + warp_emulation.cooked_y - warp_emulation.raw_dy;
++    failed_error = max( fabs( x - warp_emulation.prewarp.x - warp_emulation.prewarp_x ),
++                        fabs( y - warp_emulation.prewarp.y - warp_emulation.prewarp_y ) );
++    applied_error = max( fabs( x - warp_emulation.target.x ), fabs( y - warp_emulation.target.y ) );
++    tolerance = exact ? 0.25 : min( 8.0, max( 2.0, span / 8.0 ) );
+ 
+     if (failed_error <= tolerance && applied_error >= failed_error + span / 2.0)
+         return WARP_PROBE_FAILED;
+@@ -1178,11 +1228,26 @@ static enum warp_probe_result warp_emulation_probe( Display *display, POINT pos,
+     return WARP_PROBE_AMBIGUOUS;
+ }
+ 
++/* Used with WarpEmulation=enabled, warp_emulation_mutex must be held.  Assume that
++ * warps fail, but not after one provably worked: the server can start to apply
++ * them at any time, for instance once XWayland has locked the pointer, and
++ * correcting those too would cancel the motion out.  Keep the last verdict when
++ * in doubt. */
++static enum warp_probe_result warp_emulation_judge( Display *display, POINT pos, Time time )
++{
++    enum warp_probe_result probe = warp_emulation_probe( display, pos, time, TRUE );
++
++    if (probe == WARP_PROBE_APPLIED) warp_emulation.warp_applied = TRUE;
++    else if (probe == WARP_PROBE_FAILED) warp_emulation.warp_applied = FALSE;
++    warp_emulation.reporting = !warp_emulation.warp_applied;
++    return probe;
++}
++
+ static POINT map_emulated_warp_coords( Display *display, POINT pos, Time time, BOOL allow_probe )
+ {
+     enum warp_probe_result probe = WARP_PROBE_AMBIGUOUS;
+     BOOL newly_active = FALSE;
+-    POINT result = pos;
++    POINT result = pos, offset;
+ 
+     pthread_mutex_lock( &warp_emulation_mutex );
+     if (!warp_emulation.buttons || (warp_emulation.buttons & (warp_emulation.buttons - 1))) goto done;
+@@ -1191,10 +1256,13 @@ static POINT map_emulated_warp_coords( Display *display, POINT pos, Time time, B
+     {
+         warp_emulation.pending = FALSE;
+         if (pointer_config.warp_emulation == POINTER_WARP_ENABLED)
+-            warp_emulation.reporting = TRUE;
++        {
++            if (allow_probe) probe = warp_emulation_judge( display, pos, time );
++            else warp_emulation.reporting = !warp_emulation.warp_applied;
++        }
+         else if (allow_probe)
+         {
+-            probe = warp_emulation_probe( display, pos, time );
++            probe = warp_emulation_probe( display, pos, time, FALSE );
+             if (probe == WARP_PROBE_FAILED)
+             {
+                 if (warp_emulation.failed_votes < WARP_EMULATION_FAILURE_VOTES)
+@@ -1214,6 +1282,10 @@ static POINT map_emulated_warp_coords( Display *display, POINT pos, Time time, B
+         }
+     }
+ 
++    offset = warp_emulation_subpixel_offset();
++    result.x += offset.x;
++    result.y += offset.y;
++
+     if (!warp_emulation.reporting)
+     {
+         /* Native motion went out for this drag, so the release must stay
+@@ -1221,8 +1293,8 @@ static POINT map_emulated_warp_coords( Display *display, POINT pos, Time time, B
+         if (allow_probe) warp_emulation.delivered_this_drag = FALSE;
+         goto done;
+     }
+-    warp_emulation.reported.x = warp_emulation.target.x + pos.x - warp_emulation.prewarp.x;
+-    warp_emulation.reported.y = warp_emulation.target.y + pos.y - warp_emulation.prewarp.y;
++    warp_emulation.reported.x = warp_emulation.target.x + result.x - warp_emulation.prewarp.x;
++    warp_emulation.reported.y = warp_emulation.target.y + result.y - warp_emulation.prewarp.y;
+     result = warp_emulation.reported;
+     if (allow_probe) warp_emulation.delivered_this_drag = TRUE;
+ 
+@@ -1269,13 +1341,26 @@ static void warp_emulation_raw_motion( Display *display, int sourceid, Time time
+  * threads, where is_old_motion_event() cannot recognise the request serial.
+  * Suppress every exact-target copy until the first non-target cooked motion;
+  * the next warp generation replaces this target if no such motion arrives. */
+-static BOOL warp_emulation_ignore_synthetic( POINT pos )
++static BOOL warp_emulation_ignore_synthetic( Display *display, POINT pos, double cooked_x,
++                                             double cooked_y, Time time )
+ {
++    enum warp_probe_result probe = WARP_PROBE_AMBIGUOUS;
+     BOOL ignore = FALSE;
++    POINT offset;
+ 
+     pthread_mutex_lock( &warp_emulation_mutex );
++    warp_emulation.cooked_x = cooked_x;
++    warp_emulation.cooked_y = cooked_y;
++    /* Warps end on whole pixels, so this is real motion within the target pixel.
++     * It may be the only event which can still tell where the last warp went. */
++    if (warp_emulation.pending && (cooked_x || cooked_y) &&
++        pointer_config.warp_emulation == POINTER_WARP_ENABLED &&
++        (probe = warp_emulation_judge( display, pos, time )) != WARP_PROBE_AMBIGUOUS)
++        warp_emulation.pending = FALSE;
++    offset = warp_emulation_subpixel_offset();
+     if (warp_emulation.synthetic_pending && pos.x == warp_emulation.target.x &&
+-        pos.y == warp_emulation.target.y) ignore = TRUE;
++        pos.y == warp_emulation.target.y && !offset.x && !offset.y &&
++        probe != WARP_PROBE_FAILED) ignore = TRUE;
+     else if (warp_emulation.synthetic_pending) warp_emulation.synthetic_pending = FALSE;
+     pthread_mutex_unlock( &warp_emulation_mutex );
+     if (ignore) TRACE( "ignoring cross-thread synthetic warp motion at %s\n", wine_dbgstr_point( &pos ) );
+@@ -1296,6 +1381,7 @@ static void warp_emulation_reconcile_motion( unsigned int state )
+         warp_emulation.synthetic_pending = FALSE;
+         warp_emulation.raw_seen = FALSE;
+         warp_emulation.delivered_this_drag = FALSE;
++        warp_emulation_reset_subpixel();
+         warp_emulation.buttons = buttons;
+     }
+     pthread_mutex_unlock( &warp_emulation_mutex );
+@@ -1312,6 +1398,19 @@ static BOOL warp_emulation_get_position( POINT *pos )
+     return reporting;
+ }
+ 
++/* End a drag where its last native motion was reported. */
++static POINT warp_emulation_add_subpixel_offset( POINT pos )
++{
++    POINT offset;
++
++    pthread_mutex_lock( &warp_emulation_mutex );
++    offset = warp_emulation_subpixel_offset();
++    pthread_mutex_unlock( &warp_emulation_mutex );
++    pos.x += offset.x;
++    pos.y += offset.y;
++    return pos;
++}
++
+ /* The release may be reported in the emulated space only when the drag's own
+  * motion stream was delivered there. Remapping a release whose motion went
+  * out native lands it back at the anchor, which reads as the control
+@@ -2785,6 +2884,8 @@ BOOL X11DRV_ButtonRelease( HWND hwnd, XEvent *xev )
+     {
+         if (button_up_flags[button] && warp_emulation_delivered_this_drag())
+             pt = map_emulated_warp_coords( event->display, pt, event->time, FALSE );
++        else if (button_up_flags[button])
++            pt = warp_emulation_add_subpixel_offset( pt );
+         warp_emulation_button_release( event->button );
+     }
+     if (button >= NB_BUTTONS)
+@@ -2802,7 +2903,9 @@ BOOL X11DRV_ButtonRelease( HWND hwnd, XEvent *xev )
+ }
+ 
+ 
+-static BOOL x11drv_motion_notify( HWND hwnd, XEvent *xev, BOOL co_reported_scroll )
++/* cooked_x and cooked_y are the sub-pixel part of the position, when known */
++static BOOL x11drv_motion_notify( HWND hwnd, XEvent *xev, BOOL co_reported_scroll,
++                                  double cooked_x, double cooked_y )
+ {
+     XMotionEvent *event = &xev->xmotion;
+     POINT pt = { event->x, event->y }, root = { event->x_root, event->y_root };
+@@ -2819,7 +2922,7 @@ static BOOL x11drv_motion_notify( HWND hwnd, XEvent *xev, BOOL co_reported_scrol
+     }
+ 
+     pt = map_event_coords( hwnd, event->window, event->root, root, pt );
+-    if (warp_emulation_ignore_synthetic( pt )) return FALSE;
++    if (warp_emulation_ignore_synthetic( event->display, pt, cooked_x, cooked_y, event->time )) return FALSE;
+ #ifdef XIScrollClass
+     if (xinput2_smooth_scroll)
+     {
+@@ -2849,7 +2952,7 @@ static BOOL x11drv_motion_notify( HWND hwnd, XEvent *xev, BOOL co_reported_scrol
+  */
+ BOOL X11DRV_MotionNotify( HWND hwnd, XEvent *xev )
+ {
+-    return x11drv_motion_notify( hwnd, xev, FALSE );
++    return x11drv_motion_notify( hwnd, xev, FALSE, 0.0, 0.0 );
+ }
+ 
+ 
+@@ -3071,14 +3174,15 @@ static BOOL forward_xinput2_core_motion( HWND hwnd, XIDeviceEvent *event, BOOL c
+     core.xmotion.root = event->root;
+     core.xmotion.subwindow = event->child;
+     core.xmotion.time = event->time;
+-    core.xmotion.x = event->event_x;
+-    core.xmotion.y = event->event_y;
+-    core.xmotion.x_root = event->root_x;
+-    core.xmotion.y_root = event->root_y;
++    core.xmotion.x = floor( event->event_x );
++    core.xmotion.y = floor( event->event_y );
++    core.xmotion.x_root = floor( event->root_x );
++    core.xmotion.y_root = floor( event->root_y );
+     core.xmotion.state = xinput2_core_state( event );
+     core.xmotion.is_hint = NotifyNormal;
+     core.xmotion.same_screen = True;
+-    return x11drv_motion_notify( hwnd, &core, co_reported_scroll );
++    return x11drv_motion_notify( hwnd, &core, co_reported_scroll, event->root_x - floor( event->root_x ),
++                                 event->root_y - floor( event->root_y ) );
+ }
+ 
+ /* latest value of each scroll axis in one event, and whether it carries motion */
